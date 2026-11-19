@@ -135,3 +135,16 @@ def update_remote_player_status(
         db.commit()
         db.refresh(remote_player)
         return remote_player
+
+
+def delete_remote_player_by_id(remote_player_id: int):
+    if remote_player_id == None:
+        return False
+    with dbi.session() as db:
+        deleted = (
+            db.query(dbi.dm.RemotePlayer)
+            .filter(dbi.dm.RemotePlayer.id == remote_player_id)
+            .delete()
+        )
+        db.commit()
+        return deleted

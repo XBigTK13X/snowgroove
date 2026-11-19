@@ -3,15 +3,17 @@ import Snow from '@snowsuite/expo-snowui'
 
 export default function DeviceDetailsPage(props) {
     const { apiClient, changeTargetPlayer, routes } = useAppContext()
-    const { navPush, currentRoute } = C.useSnowContext(props)
+    const { navPush, navPop, currentRoute } = C.useSnowContext(props)
     const [remotePlayer, setRemotePlayer] = C.React.useState(null)
     const [canKill, setCanKill] = C.React.useState(null)
     const [killed, setKilled] = C.React.useState(null)
+    const [isAdmin, setIsAdmin] = C.React.useState(null)
 
     C.React.useEffect(() => {
         apiClient.getRemotePlayer(currentRoute?.routeParams?.remotePlayerId).then((response) => {
             setRemotePlayer(response.player)
             setCanKill(response.can_kill)
+            setIsAdmin(response.is_admin)
         })
     }, [])
 
@@ -61,6 +63,11 @@ export default function DeviceDetailsPage(props) {
                             setCanKill(response.can_kill)
                             setKilled(true)
                         })
+                    })
+                }} /> : null}
+                {isAdmin ? <C.SnowTextButton title="Delete Device (hold)" onLongPress={() => {
+                    apiClient.deleteRemotePlayer(currentRoute?.routeParams?.remotePlayerId).then(() => {
+                        navPop()
                     })
                 }} /> : null}
             </C.SnowGrid>

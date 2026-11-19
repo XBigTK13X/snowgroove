@@ -85,6 +85,8 @@ def get_user_list():
 
 
 def delete_user_by_id(user_id: int):
+    if user_id == None:
+        return False
     with dbi.session() as db:
         deleted = db.query(dbi.dm.User).filter(dbi.dm.User.id == user_id).delete()
         db.commit()

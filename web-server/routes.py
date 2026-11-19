@@ -322,6 +322,7 @@ def music_session_routes(router):
         return {
             'player': player,
             'can_kill': not auth_user.ticket.has_restrictions(),
+            'is_admin': auth_user.is_admin(),
         }
 
     @router.get('/remote-player/status', tags=['Music Session'])
@@ -364,6 +365,15 @@ def music_session_routes(router):
         )
         db.op.delete_music_session(remote_player_id=remote_player_id)
         return True
+
+    @router.delete('/remote-player/{remote_player_id}', tags=['Music Session'])
+    def delete_remote_player(
+        auth_user: Annotated[am.User, Security(get_current_user, scopes=[])],
+        remote_player_id: int,
+    ):
+        if not auth_user.is_admin():
+            return None
+        return db.op.delete_remote_player_by_id(remote_player_id=remote_player_id)
 
     @router.get('/music-session', tags=['Music Session'])
     def get_music_session(
