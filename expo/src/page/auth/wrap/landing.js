@@ -77,7 +77,7 @@ export default function LandingPage(props) {
         let playerControls = (
             <C.View>
                 <C.SnowText center>{nowPlaying}</C.SnowText>
-                <C.SnowBreak />
+                <C.SnowTarget focusStart />
             </C.View>
         )
         if (currentAudioFile) {

@@ -21,6 +21,8 @@ from settings import config
 
 _cast_cache = {}
 _cache_lock = threading.Lock()
+_status_cache = {}
+_status_cache_lock = threading.Lock()
 
 
 class ConnectionStatusListener:
@@ -46,6 +48,8 @@ class ConnectionStatusListener:
             CONNECTION_STATUS_LOST,
             CONNECTION_STATUS_CONNECTING,
         ):
+            with _status_cache_lock:
+                _status_cache.pop(self.remote_player_id, None)
             db.op.update_remote_player_status(
                 remote_player_id=self.remote_player_id,
                 is_online=False,
@@ -81,7 +85,7 @@ class TrackCompletionListener:
 
 def scan_remote_players():
     log.player('Starting remote player scan...')
-    devices, browser = pychromecast.get_chromecasts()
+    devices, browser = pychromecast.get_chromecasts(timeout=5)
     browser.stop_discovery()
 
     remote_players = []
@@ -107,6 +111,18 @@ def scan_remote_players():
     return remote_players
 
 
+def _evict_cached_cast(player_uuid):
+    if not player_uuid:
+        return
+    with _cache_lock:
+        stale_device = _cast_cache.pop(player_uuid, None)
+    if stale_device:
+        try:
+            stale_device.disconnect(timeout=2.0)
+        except Exception:
+            pass
+
+
 def _get_cached_cast(connection_info, remote_player_id=None, force_refresh=False):
     player_uuid = connection_info.get('uuid')
     if not player_uuid:
@@ -118,19 +134,17 @@ def _get_cached_cast(connection_info, remote_player_id=None, force_refresh=False
         if cast_device and not force_refresh:
             if cast_device.socket_client and cast_device.socket_client.is_connected:
                 return cast_device
-            else:
-                try:
-                    cast_device.disconnect()
-                except Exception:
-                    pass
-                _cast_cache.pop(player_uuid, None)
-
-        if cast_device and force_refresh:
-            try:
-                cast_device.disconnect()
-            except Exception:
-                pass
             _cast_cache.pop(player_uuid, None)
+        elif cast_device and force_refresh:
+            _cast_cache.pop(player_uuid, None)
+        else:
+            cast_device = None
+
+    if cast_device:
+        try:
+            cast_device.disconnect(timeout=2.0)
+        except Exception:
+            pass
 
     try:
         if config.debug_remote_players:
@@ -187,7 +201,7 @@ def _connect(connection_info, remote_player_id=None, timeout=3.0):
 
     if not cast_device.socket_client or not cast_device.socket_client.is_connected:
         try:
-            cast_device.disconnect()
+            cast_device.disconnect(timeout=2.0)
         except Exception:
             pass
         raise pychromecast.error.PyChromecastError(
@@ -230,9 +244,8 @@ def attach_listener(connection_info, on_track_finished, remote_player_id=None):
                 f'[Chromecast-DEBUG] Re-attaching track completion listener for cast target UUID: {cast_device.cast_info.uuid}'
             )
 
-        media_controller._status_listeners = []
         listener = TrackCompletionListener(cast_device, on_track_finished)
-        media_controller.register_status_listener(listener)
+        media_controller._status_listeners = [listener]
     except Exception as error_message:
         log.player(
             f'Failed to re-attach Chromecast completion listener: {error_message}'
@@ -297,7 +310,11 @@ def act(remote_player, remote_action, music_session):
             if 0.0 <= volume_level <= 1.0:
                 scaled_volume = volume_level * 0.7
                 cast_device.set_volume(scaled_volume)
+
+        with _status_cache_lock:
+            _status_cache.pop(remote_player.id, None)
     except Exception as error_message:
+        _evict_cached_cast(connection_info.get('uuid'))
         log.player(
             f'Failed to execute action {remote_action} on {remote_player.name}: {error_message}'
         )
@@ -376,11 +393,13 @@ def play(connection_info, audio_file, on_track_finished=None, remote_player_id=N
                             '[Chromecast-DEBUG] Target file is already active on device. Updating tracking listener and skipping redundant initialization.'
                         )
                     if on_track_finished:
-                        cast_device.media_controller._status_listeners = []
                         listener = TrackCompletionListener(
                             cast_device, on_track_finished
                         )
-                        cast_device.media_controller.register_status_listener(listener)
+                        cast_device.media_controller._status_listeners = [listener]
+                    if remote_player_id is not None:
+                        with _status_cache_lock:
+                            _status_cache.pop(remote_player_id, None)
                     return
             except Exception:
                 pass
@@ -411,12 +430,14 @@ def play(connection_info, audio_file, on_track_finished=None, remote_player_id=N
                     and status.player_state == 'PAUSED'
                 ):
                     if on_track_finished:
-                        media_controller._status_listeners = []
                         listener = TrackCompletionListener(
                             cast_device, on_track_finished
                         )
-                        media_controller.register_status_listener(listener)
+                        media_controller._status_listeners = [listener]
                     media_controller.play()
+                    if remote_player_id is not None:
+                        with _status_cache_lock:
+                            _status_cache.pop(remote_player_id, None)
                     return
         except pychromecast.error.PyChromecastError as block_err:
             log.player(
@@ -438,9 +459,8 @@ def play(connection_info, audio_file, on_track_finished=None, remote_player_id=N
                 log.player(
                     '[Chromecast-DEBUG] Registering push event listener class onto hardware media controller channel.'
                 )
-            media_controller._status_listeners = []
             listener = TrackCompletionListener(cast_device, on_track_finished)
-            media_controller.register_status_listener(listener)
+            media_controller._status_listeners = [listener]
 
         media_controller.play_media(
             url=encoded_audio_url,
@@ -458,7 +478,12 @@ def play(connection_info, audio_file, on_track_finished=None, remote_player_id=N
             log.player(
                 f'Post-play media controller active block failed to resolve: {block_err}'
             )
+
+        if remote_player_id is not None:
+            with _status_cache_lock:
+                _status_cache.pop(remote_player_id, None)
     except Exception as error_message:
+        _evict_cached_cast(connection_info.get('uuid'))
         log.player(f'Play routine failed with exception: {error_message}')
         if remote_player_id is not None:
             db.op.update_remote_player_status(
@@ -469,8 +494,14 @@ def play(connection_info, audio_file, on_track_finished=None, remote_player_id=N
 
 
 def get_status(remote_player):
+    now = time.time()
+    with _status_cache_lock:
+        cached_entry = _status_cache.get(remote_player.id)
+        if cached_entry and (now - cached_entry['timestamp']) < 1.5:
+            return cached_entry['status']
+
+    connection_info = json.loads(remote_player.connection_info_json)
     try:
-        connection_info = json.loads(remote_player.connection_info_json)
         cast_device = _get_cached_cast(
             connection_info=connection_info,
             remote_player_id=remote_player.id,
@@ -541,6 +572,19 @@ def get_status(remote_player):
         else:
             media_status = 'stopped'
 
+        status_result = {
+            'position_seconds': position_seconds,
+            'is_playing': is_playing,
+            'volume': normalized_volume,
+            'player_state': media_status,
+        }
+
+        with _status_cache_lock:
+            _status_cache[remote_player.id] = {
+                'timestamp': time.time(),
+                'status': status_result,
+            }
+
         db.op.update_remote_player_status(
             remote_player_id=remote_player.id,
             is_online=True,
@@ -550,17 +594,9 @@ def get_status(remote_player):
             last_seen=time.time(),
         )
 
-        return {
-            'position_seconds': position_seconds,
-            'is_playing': is_playing,
-            'volume': normalized_volume,
-            'player_state': media_status,
-        }
+        return status_result
     except Exception as error_message:
-        player_uuid = connection_info.get('uuid')
-        if player_uuid:
-            with _cache_lock:
-                _cast_cache.pop(player_uuid, None)
+        _evict_cached_cast(connection_info.get('uuid'))
 
         log.player(
             f'Failed to fetch status from Chromecast device {remote_player.name}: {error_message}'

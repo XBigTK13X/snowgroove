@@ -12,11 +12,39 @@ from log import log
 from settings import config
 
 _active_subscriptions = {}
+_subscriptions_lock = threading.Lock()
+_soco_cache = {}
+_soco_cache_lock = threading.Lock()
+_status_cache = {}
+_status_cache_lock = threading.Lock()
 
 
 def _log_debug(message):
     if config.debug_remote_players:
         log.player(f'[Sonos-DEBUG] {message}')
+
+
+def _get_soco_player(device_ip):
+    with _soco_cache_lock:
+        player = _soco_cache.get(device_ip)
+        if player is None:
+            player = soco.SoCo(device_ip)
+            _soco_cache[device_ip] = player
+        return player
+
+
+def _parse_seconds(time_str):
+    if not time_str or not isinstance(time_str, str):
+        return 0
+    parts = time_str.split(':')
+    try:
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+        elif len(parts) == 2:
+            return int(parts[0]) * 60 + int(parts[1])
+    except ValueError:
+        return 0
+    return 0
 
 
 class SonosTrackCompletionListener:
@@ -26,18 +54,18 @@ class SonosTrackCompletionListener:
         self.remote_player_id = remote_player_id
         self._was_playing = False
         self.subscription = None
-        self._event_thread = None
-        self._poll_thread = None
-        self._running = False
+        self._stop_event = threading.Event()
+        self._monitor_thread = None
         self._initial_track_uri = None
         self._last_pos_sec = 0
+        self._last_poll_time = 0.0
         _log_debug(
             f'SonosTrackCompletionListener provisioned for speaker UID: {sonos_player.uid}'
         )
 
     def start(self, subscription):
         self.subscription = subscription
-        self._running = True
+        self._stop_event.clear()
 
         try:
             current_info = self.sonos_player.get_current_track_info()
@@ -49,24 +77,8 @@ class SonosTrackCompletionListener:
         except Exception:
             self._initial_track_uri = None
 
-        self._event_thread = threading.Thread(target=self._event_loop, daemon=True)
-        self._event_thread.start()
-
-        self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True)
-        self._poll_thread.start()
-
-    def _parse_seconds(self, time_str):
-        if not time_str or not isinstance(time_str, str):
-            return 0
-        parts = time_str.split(':')
-        try:
-            if len(parts) == 3:
-                return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
-            elif len(parts) == 2:
-                return int(parts[0]) * 60 + int(parts[1])
-        except ValueError:
-            return 0
-        return 0
+        self._monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
+        self._monitor_thread.start()
 
     def _check_completion(self):
         try:
@@ -74,8 +86,8 @@ class SonosTrackCompletionListener:
             transport_info = self.sonos_player.get_current_transport_info()
             state = transport_info.get('current_transport_state')
 
-            pos_sec = self._parse_seconds(track_info.get('position'))
-            dur_sec = self._parse_seconds(track_info.get('duration'))
+            pos_sec = _parse_seconds(track_info.get('position'))
+            dur_sec = _parse_seconds(track_info.get('duration'))
             current_uri = track_info.get('uri')
 
             if state == 'PLAYING':
@@ -102,12 +114,36 @@ class SonosTrackCompletionListener:
 
             self._last_pos_sec = pos_sec
 
+            if self.remote_player_id is not None:
+                if state == 'PLAYING':
+                    player_state = 'playing'
+                elif state in ('PAUSED_PLAYBACK', 'PAUSED'):
+                    player_state = 'paused'
+                elif state in ('TRANSITIONING',):
+                    player_state = 'buffering'
+                elif has_finished or pos_wrapped_around:
+                    player_state = 'complete'
+                else:
+                    player_state = 'stopped'
+
+                with _status_cache_lock:
+                    existing = _status_cache.get(self.remote_player_id, {})
+                    _status_cache[self.remote_player_id] = {
+                        'timestamp': time.time(),
+                        'status': {
+                            'position_seconds': pos_sec,
+                            'is_playing': state == 'PLAYING',
+                            'volume': existing.get('status', {}).get('volume', 0.0),
+                            'player_state': player_state,
+                        },
+                    }
+
             if has_advanced or has_finished or pos_wrapped_around:
                 _log_debug(
                     f'Sonos end-of-track verified (Advanced: {has_advanced}, Finished: {has_finished}, Wrapped: {pos_wrapped_around}). Triggering next hook.'
                 )
                 self._was_playing = False
-                self._running = False
+                self._stop_event.set()
                 threading.Thread(target=self._trigger_completion, daemon=True).start()
                 return True
         except Exception as check_err:
@@ -120,11 +156,11 @@ class SonosTrackCompletionListener:
                 )
         return False
 
-    def _event_loop(self):
-        _log_debug(f'Sonos event listener thread started for {self.sonos_player.uid}')
-        while self._running and self.subscription:
+    def _monitor_loop(self):
+        _log_debug(f'Sonos monitor thread started for {self.sonos_player.uid}')
+        while not self._stop_event.is_set() and self.subscription:
             try:
-                event = self.subscription.events.get(timeout=0.5)
+                event = self.subscription.events.get(timeout=1.0)
                 transport_state = event.variables.get('current_transport_state')
                 _log_debug(
                     f'Inbound UPnP AVTransport event received -> State: {transport_state}. Was playing flag: {self._was_playing}'
@@ -134,10 +170,15 @@ class SonosTrackCompletionListener:
 
                 if self._check_completion():
                     break
+                self._last_poll_time = time.time()
             except queue.Empty:
-                continue
+                now = time.time()
+                if self._was_playing and (now - self._last_poll_time) >= 2.0:
+                    self._last_poll_time = now
+                    if self._check_completion():
+                        break
             except Exception as loop_err:
-                _log_debug(f'Exception inside Sonos event listener loop: {loop_err}')
+                _log_debug(f'Exception inside Sonos monitor loop: {loop_err}')
                 if self.remote_player_id is not None:
                     db.op.update_remote_player_status(
                         remote_player_id=self.remote_player_id,
@@ -146,22 +187,12 @@ class SonosTrackCompletionListener:
                     )
                 break
 
-    def _poll_loop(self):
-        _log_debug(f'Sonos polling thread started for {self.sonos_player.uid}')
-        while self._running:
-            time.sleep(1.0)
-            if not self._running:
-                break
-            if self._was_playing:
-                if self._check_completion():
-                    break
-
     def _trigger_completion(self):
         self.unsubscribe()
         self.on_finished_callback()
 
     def unsubscribe(self):
-        self._running = False
+        self._stop_event.set()
         _log_debug(
             f'Tearing down active UPnP subscription for Sonos client: {self.sonos_player.uid}'
         )
@@ -171,11 +202,19 @@ class SonosTrackCompletionListener:
             except Exception as unsub_err:
                 _log_debug(f'Gracefully ignored unsubscription exception: {unsub_err}')
             self.subscription = None
-        _active_subscriptions.pop(self.sonos_player.uid, None)
+        if (
+            self._monitor_thread
+            and self._monitor_thread.is_alive()
+            and self._monitor_thread != threading.current_thread()
+        ):
+            self._monitor_thread.join(timeout=1.0)
+        with _subscriptions_lock:
+            if _active_subscriptions.get(self.sonos_player.uid) is self:
+                _active_subscriptions.pop(self.sonos_player.uid, None)
 
 
 def scan_remote_players():
-    zone_players = soco.discover()
+    zone_players = soco.discover(timeout=5)
 
     remote_players = []
 
@@ -183,7 +222,6 @@ def scan_remote_players():
         return remote_players
 
     for player in zone_players:
-        device_info = player.get_current_track_info()
         speaker_info = player.get_speaker_info()
 
         model_name = speaker_info.get('model_name', 'Sonos Player')
@@ -208,18 +246,22 @@ def scan_remote_players():
 
 def act(remote_player, remote_action, music_session):
     connection_info = json.loads(remote_player.connection_info_json)
-    sonos_player = soco.SoCo(connection_info['host'])
+    sonos_player = _get_soco_player(connection_info['host'])
 
     try:
         if remote_action == 'pause':
             uid = connection_info.get('uid')
-            if uid in _active_subscriptions:
-                _active_subscriptions[uid].unsubscribe()
+            with _subscriptions_lock:
+                existing = _active_subscriptions.get(uid)
+            if existing:
+                existing.unsubscribe()
             sonos_player.pause()
         elif remote_action == 'stop':
             uid = connection_info.get('uid')
-            if uid in _active_subscriptions:
-                _active_subscriptions[uid].unsubscribe()
+            with _subscriptions_lock:
+                existing = _active_subscriptions.get(uid)
+            if existing:
+                existing.unsubscribe()
             sonos_player.stop()
         elif remote_action.startswith('seek--'):
             seek_target = remote_action.split('seek--')[-1]
@@ -232,6 +274,8 @@ def act(remote_player, remote_action, music_session):
             volume_level = float(volume_target)
             if 0.0 <= volume_level <= 1.0:
                 sonos_player.volume = volume_level * 100
+        with _status_cache_lock:
+            _status_cache.pop(remote_player.id, None)
     except Exception as action_error:
         log.player(f'Sonos action failed for {remote_player.name}: {action_error}')
         db.op.update_remote_player_status(
@@ -247,11 +291,13 @@ def attach_listener(
     if not on_track_finished:
         return
 
-    sonos_player = soco.SoCo(device_ip)
+    sonos_player = _get_soco_player(device_ip)
     uid = device_uid or sonos_player.uid
 
-    if uid in _active_subscriptions:
-        _active_subscriptions[uid].unsubscribe()
+    with _subscriptions_lock:
+        existing = _active_subscriptions.get(uid)
+    if existing:
+        existing.unsubscribe()
 
     try:
         _log_debug(f'Re-attaching UPnP event listener for restored speaker {uid}...')
@@ -260,7 +306,8 @@ def attach_listener(
         )
         sub = sonos_player.avTransport.subscribe()
         listener.start(sub)
-        _active_subscriptions[uid] = listener
+        with _subscriptions_lock:
+            _active_subscriptions[uid] = listener
     except Exception as err:
         log.player(f'Failed to re-attach Sonos completion listener: {err}')
         if remote_player_id is not None:
@@ -313,16 +360,18 @@ def play(
     escaped_audio_url = html.escape(encoded_audio_url)
     escaped_cover_art_url = html.escape(cover_art_url) if cover_art_url else ''
 
-    sonos_player = soco.SoCo(device_ip)
+    sonos_player = _get_soco_player(device_ip)
 
     uid = device_uid or sonos_player.uid
     _log_debug(f'Resolved player unique identification hash: {uid}')
 
-    if uid in _active_subscriptions:
+    with _subscriptions_lock:
+        existing = _active_subscriptions.get(uid)
+    if existing:
         _log_debug(
             'Stale active UPnP subscription mapping discovered for this unit. Purging old connection.'
         )
-        _active_subscriptions[uid].unsubscribe()
+        existing.unsubscribe()
 
     try:
         try:
@@ -358,8 +407,12 @@ def play(
                 )
                 sub = sonos_player.avTransport.subscribe()
                 listener.start(sub)
-                _active_subscriptions[uid] = listener
+                with _subscriptions_lock:
+                    _active_subscriptions[uid] = listener
             sonos_player.play()
+            if remote_player_id is not None:
+                with _status_cache_lock:
+                    _status_cache.pop(remote_player_id, None)
             return
 
         meta_xml = (
@@ -399,12 +452,16 @@ def play(
             )
             sub = sonos_player.avTransport.subscribe()
             listener.start(sub)
-            _active_subscriptions[uid] = listener
+            with _subscriptions_lock:
+                _active_subscriptions[uid] = listener
 
         _log_debug(
             'Firing play command tracking request for queue position point index 0.'
         )
         sonos_player.play_from_queue(0)
+        if remote_player_id is not None:
+            with _status_cache_lock:
+                _status_cache.pop(remote_player_id, None)
         _log_debug('Sonos network packet transaction pipeline completed successfully.')
     except Exception as sonos_err:
         log.player(
@@ -419,20 +476,20 @@ def play(
 
 
 def get_status(remote_player):
+    now = time.time()
+    with _status_cache_lock:
+        cached_entry = _status_cache.get(remote_player.id)
+        if cached_entry and (now - cached_entry['timestamp']) < 1.5:
+            return cached_entry['status']
+
     connection_info = json.loads(remote_player.connection_info_json)
-    sonos_player = soco.SoCo(connection_info['host'])
+    sonos_player = _get_soco_player(connection_info['host'])
 
     try:
         track_info = sonos_player.get_current_track_info()
         transport_info = sonos_player.get_current_transport_info()
 
-        position_str = track_info.get('position', '0:00:00')
-        parts = position_str.split(':')
-        position_seconds = 0
-        if len(parts) == 3:
-            position_seconds = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
-        elif len(parts) == 2:
-            position_seconds = int(parts[0]) * 60 + int(parts[1])
+        position_seconds = _parse_seconds(track_info.get('position', '0:00:00'))
 
         current_state = transport_info.get('current_transport_state', 'STOPPED')
         is_playing = current_state == 'PLAYING'
@@ -447,24 +504,26 @@ def get_status(remote_player):
         elif current_state in ('TRANSITIONING',):
             player_state = 'buffering'
         elif current_state == 'STOPPED':
-            dur_sec = 0
-            duration_str = track_info.get('duration', '0:00:00')
-            dur_parts = duration_str.split(':') if duration_str else []
-            if len(dur_parts) == 3:
-                dur_sec = (
-                    int(dur_parts[0]) * 3600
-                    + int(dur_parts[1]) * 60
-                    + int(dur_parts[2])
-                )
-            elif len(dur_parts) == 2:
-                dur_sec = int(dur_parts[0]) * 60 + int(dur_parts[1])
-
+            dur_sec = _parse_seconds(track_info.get('duration', '0:00:00'))
             if dur_sec > 0 and position_seconds >= (dur_sec - 2):
                 player_state = 'complete'
             else:
                 player_state = 'stopped'
         else:
             player_state = 'stopped'
+
+        status_result = {
+            'position_seconds': position_seconds,
+            'is_playing': is_playing,
+            'volume': normalized_volume,
+            'player_state': player_state,
+        }
+
+        with _status_cache_lock:
+            _status_cache[remote_player.id] = {
+                'timestamp': time.time(),
+                'status': status_result,
+            }
 
         db.op.update_remote_player_status(
             remote_player_id=remote_player.id,
@@ -475,12 +534,7 @@ def get_status(remote_player):
             last_seen=time.time(),
         )
 
-        return {
-            'position_seconds': position_seconds,
-            'is_playing': is_playing,
-            'volume': normalized_volume,
-            'player_state': player_state,
-        }
+        return status_result
     except soco.exceptions.SoCoUPnPException as upnp_error:
         if (
             upnp_error.error_code == '711'

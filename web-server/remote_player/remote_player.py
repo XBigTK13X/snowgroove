@@ -106,11 +106,13 @@ class RemotePlayers:
                         device_ip=connection_info['host'],
                         on_track_finished=lambda: message_queue.put('track_finished'),
                         device_uid=connection_info.get('uid'),
+                        remote_player_id=remote_player.id,
                     )
                 elif remote_player.kind == 'chromecast':
                     chromecast.attach_listener(
                         connection_info=connection_info,
                         on_track_finished=lambda: message_queue.put('track_finished'),
+                        remote_player_id=remote_player.id,
                     )
 
             log.player(
@@ -325,6 +327,7 @@ class RemotePlayers:
                     audio_file=current_audio_file,
                     on_track_finished=on_finished,
                     device_uid=connection_info.get('uid'),
+                    remote_player_id=remote_player.id,
                 )
             else:
                 sonos.act(remote_player, remote_action, music_session)
@@ -336,7 +339,10 @@ class RemotePlayers:
                 ]
                 connection_info = json.loads(remote_player.connection_info_json)
                 chromecast.play(
-                    connection_info, current_audio_file, on_track_finished=on_finished
+                    connection_info,
+                    current_audio_file,
+                    on_track_finished=on_finished,
+                    remote_player_id=remote_player.id,
                 )
             else:
                 chromecast.act(remote_player, remote_action, music_session)

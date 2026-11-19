@@ -1,21 +1,64 @@
+import asyncio
+from contextlib import asynccontextmanager
+import faulthandler
 import os
-from log import log
-from fastapi import FastAPI, APIRouter, Request
-from fastapi.responses import RedirectResponse
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi import FastAPI, Request, status
+import signal
+import socket
+import threading
+import time
+
+import anyio
+from fastapi import APIRouter, FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, RedirectResponse
+import soco.config
 
 import auth
+from log import log
 import routes
 from settings import config
 
+faulthandler.register(signal.SIGUSR1)
+socket.setdefaulttimeout(10.0)
+soco.config.REQUEST_TIMEOUT = 5.0
+
 config.validate(log)
+
+
+def _start_event_loop_watchdog(loop):
+    def watchdog_loop():
+        while True:
+            time.sleep(30.0)
+            heartbeat = threading.Event()
+            try:
+                loop.call_soon_threadsafe(heartbeat.set)
+            except RuntimeError:
+                return
+            if not heartbeat.wait(timeout=10.0):
+                log.critical(
+                    'Event loop unresponsive for 10s. Dumping stack traces and exiting.'
+                )
+                faulthandler.dump_traceback()
+                os._exit(1)
+
+    watchdog_thread = threading.Thread(target=watchdog_loop, daemon=True)
+    watchdog_thread.start()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    limiter.total_tokens = 200
+    running_loop = asyncio.get_running_loop()
+    _start_event_loop_watchdog(running_loop)
+    yield
+
 
 app = FastAPI(
     title='snowgroove',
     version=f'{config.server_version}',
+    lifespan=lifespan,
     swagger_ui_parameters={
         'syntaxHighlight': False,
         'operationsSorter': 'alpha',
@@ -36,8 +79,6 @@ app.add_middleware(
 )
 
 
-# Taken from https://github.com/fastapi/fastapi/issues/3361#issuecomment-1168303468
-# Gives developer friendly info when a bad request comes from the client
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     exc_str = f'{exc}'.replace('\n', ' ').replace('   ', ' ')

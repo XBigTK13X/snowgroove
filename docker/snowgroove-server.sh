@@ -7,4 +7,8 @@ rabbitmqctl set_user_tags snowgroove administrator
 rabbitmqctl set_permissions -p / snowgroove ".*" ".*" ".*"
 
 echo "Launching the web api"
-uv run uvicorn --fd 0 bin.server:app --log-config /app/docker/uvicorn-log.yaml
+exec uv run uvicorn bin.server:app \
+  --host 0.0.0.0 \
+  --port 10063 \
+  --timeout-keep-alive 15 \
+  --log-config /app/docker/uvicorn-log.yaml
