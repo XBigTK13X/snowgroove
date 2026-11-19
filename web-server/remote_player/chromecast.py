@@ -1,4 +1,5 @@
 import json
+import socket
 import threading
 import time
 import urllib.parse
@@ -21,6 +22,8 @@ from settings import config
 
 _cast_cache = {}
 _cache_lock = threading.Lock()
+_failed_cooldown = {}
+_cooldown_lock = threading.Lock()
 _status_cache = {}
 _status_cache_lock = threading.Lock()
 
@@ -118,12 +121,17 @@ def _evict_cached_cast(player_uuid):
         stale_device = _cast_cache.pop(player_uuid, None)
     if stale_device:
         try:
-            stale_device.disconnect(timeout=2.0)
+            stale_device.disconnect(timeout=1.0)
         except Exception:
             pass
 
 
-def _get_cached_cast(connection_info, remote_player_id=None, force_refresh=False):
+def _get_cached_cast(
+    connection_info,
+    remote_player_id=None,
+    force_refresh=False,
+    respect_cooldown=False,
+):
     player_uuid = connection_info.get('uuid')
     if not player_uuid:
         return None
@@ -142,9 +150,15 @@ def _get_cached_cast(connection_info, remote_player_id=None, force_refresh=False
 
     if cast_device:
         try:
-            cast_device.disconnect(timeout=2.0)
+            cast_device.disconnect(timeout=1.0)
         except Exception:
             pass
+
+    if respect_cooldown and not force_refresh:
+        with _cooldown_lock:
+            last_failed = _failed_cooldown.get(player_uuid, 0.0)
+            if (time.time() - last_failed) < 30.0:
+                return None
 
     try:
         if config.debug_remote_players:
@@ -157,6 +171,8 @@ def _get_cached_cast(connection_info, remote_player_id=None, force_refresh=False
             timeout=3.0,
         )
     except Exception as connection_error:
+        with _cooldown_lock:
+            _failed_cooldown[player_uuid] = time.time()
         log.player(
             f'Direct connection to host {connection_info["host"]} failed: {connection_error}'
         )
@@ -168,6 +184,9 @@ def _get_cached_cast(connection_info, remote_player_id=None, force_refresh=False
             )
         raise connection_error
 
+    with _cooldown_lock:
+        _failed_cooldown.pop(player_uuid, None)
+
     with _cache_lock:
         _cast_cache[player_uuid] = cast_device
 
@@ -177,6 +196,9 @@ def _get_cached_cast(connection_info, remote_player_id=None, force_refresh=False
 def _connect(connection_info, remote_player_id=None, timeout=3.0):
     device_ip = str(connection_info['host'])
     device_port = int(connection_info.get('port', 8009))
+
+    probe_sock = socket.create_connection((device_ip, device_port), timeout=1.5)
+    probe_sock.close()
 
     cast_info = CastInfo(
         services={HostServiceInfo(host=device_ip, port=device_port)},
@@ -191,7 +213,7 @@ def _connect(connection_info, remote_player_id=None, timeout=3.0):
         manufacturer=None,
     )
 
-    cast_device = pychromecast.Chromecast(cast_info=cast_info)
+    cast_device = pychromecast.Chromecast(cast_info=cast_info, tries=1)
 
     if remote_player_id is not None:
         listener = ConnectionStatusListener(remote_player_id=remote_player_id)
@@ -201,7 +223,7 @@ def _connect(connection_info, remote_player_id=None, timeout=3.0):
 
     if not cast_device.socket_client or not cast_device.socket_client.is_connected:
         try:
-            cast_device.disconnect(timeout=2.0)
+            cast_device.disconnect(timeout=1.0)
         except Exception:
             pass
         raise pychromecast.error.PyChromecastError(
@@ -505,13 +527,9 @@ def get_status(remote_player):
         cast_device = _get_cached_cast(
             connection_info=connection_info,
             remote_player_id=remote_player.id,
+            respect_cooldown=True,
         )
         if not cast_device:
-            db.op.update_remote_player_status(
-                remote_player_id=remote_player.id,
-                is_online=False,
-                last_seen=time.time(),
-            )
             return {
                 'position_seconds': 0,
                 'is_playing': False,
