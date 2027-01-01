@@ -3,8 +3,8 @@ class Config {
         this.vondoomWebApiUrl = 'http://192.168.101.10:10063' // Desktop
         this.beastWebApiUrl = 'http://beast.9914.us:10063' // Prod
 
-        this.clientVersion = "1.4.8"
-        this.clientBuildDate = "November 19, 2026"
+        this.clientVersion = "1.4.10"
+        this.clientBuildDate = "January 01, 2027"
         this.clientDevBuildNumber = 1
 
         this.debounceMilliseconds = 700

@@ -21,6 +21,7 @@ import api_models as am
 import message.write
 import snow_media
 from remote_player import remote_player
+import remote_player.volume_step as volume_step
 
 remote_players = remote_player.RemotePlayers()
 remote_players.recover_active_sessions()
@@ -477,6 +478,18 @@ def music_session_routes(router):
         remote_players.dispatch(
             remote_player=music_session.remote_player,
             remote_action=f'volume--{volume_percent}',
+        )
+
+    @router.post('/music-session/volume/step', tags=['Music Session'])
+    def step_volume_music_session(
+        auth_user: Annotated[am.User, Security(get_current_user, scopes=[])],
+        music_session_id: int = Body(embed=True),
+        steps: int = Body(embed=True),  # Positive is louder, negative is quieter
+    ):
+        music_session = db.op.get_music_session_by_id(id=music_session_id)
+        remote_players.dispatch(
+            remote_player=music_session.remote_player,
+            remote_action=volume_step.to_action(steps),
         )
 
 

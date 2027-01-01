@@ -13,6 +13,10 @@
             android:foregroundServiceType="mediaPlayback" />
 
         <receiver
+            android:name="com.simplepathstudios.snowgroove.audiocontrols.RemoteStatusPing"
+            android:exported="false" />
+
+        <receiver
             android:name="androidx.media.session.MediaButtonReceiver"
             android:exported="true">
             <intent-filter>

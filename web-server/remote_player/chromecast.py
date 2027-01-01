@@ -19,6 +19,7 @@ from pychromecast.socket_client import (
 from db import db
 from log import log
 from settings import config
+import remote_player.volume_step as volume_step
 
 _cast_cache = {}
 _cache_lock = threading.Lock()
@@ -332,6 +333,16 @@ def act(remote_player, remote_action, music_session):
             if 0.0 <= volume_level <= 1.0:
                 scaled_volume = volume_level * 0.7
                 cast_device.set_volume(scaled_volume)
+        elif volume_step.is_action(remote_action):
+            device_status = cast_device.status
+            if device_status and device_status.volume_level is not None:
+                current_level = float(device_status.volume_level) / 0.7
+                volume_level = volume_step.apply(current_level, remote_action)
+                cast_device.set_volume(volume_level * 0.7)
+            else:
+                log.player(
+                    f'Skipped volume step, current volume unknown for {remote_player.name}'
+                )
 
         with _status_cache_lock:
             _status_cache.pop(remote_player.id, None)

@@ -3,6 +3,7 @@ import threading
 import time
 from log import log
 from settings import config
+import remote_player.volume_step as volume_step
 
 
 def _log_debug(message):
@@ -165,6 +166,10 @@ def act(remote_player, remote_action, music_session):
     elif remote_action.startswith('volume--'):
         volume_target = remote_action.split('volume--')[-1]
         player_instance.set_volume(float(volume_target))
+    elif volume_step.is_action(remote_action):
+        player_instance.set_volume(
+            volume_step.apply(player_instance.volume, remote_action)
+        )
 
 
 def get_status(remote_player):

@@ -11,6 +11,7 @@ import android.os.IBinder
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import android.util.Log
 import androidx.media.session.MediaButtonReceiver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,9 +19,19 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 class SnowgrooveService : Service() {
+    companion object {
+        // Lets the ping reach the service without starting a new one
+        @Volatile
+        var runningInstance: SnowgrooveService? = null
+            private set
+    }
+
     inner class LocalBinder : Binder() {
         fun getService(): SnowgrooveService = this@SnowgrooveService
     }
@@ -47,6 +58,8 @@ class SnowgrooveService : Service() {
     private var progressJob: Job? = null
     private var currentStatus: PlayerStatus? = null
     private var lastStatus: PlayerStatus? = null
+
+    private val statusMutex = Mutex()
 
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(Dispatchers.Main + Job())
@@ -83,7 +96,7 @@ class SnowgrooveService : Service() {
                 },
             )
 
-        volumeManager = VolumeManager(context = this)
+        volumeManager = VolumeManager(context = this, mediaSession = mediaSession)
 
         val initialNotification =
             notificationManager.buildNotification(
@@ -95,6 +108,7 @@ class SnowgrooveService : Service() {
         notificationManager.startForegroundService(initialNotification)
 
         startProgressLoop()
+        runningInstance = this
     }
 
     override fun onStartCommand(
@@ -128,11 +142,9 @@ class SnowgrooveService : Service() {
         }
         if (action == "play") {
             player.resume()
-            volumeManager.resume()
         }
         if (action == "pause") {
             player.pause()
-            volumeManager.pause()
         }
     }
 
@@ -196,14 +208,17 @@ class SnowgrooveService : Service() {
 
         musicSession = session
         SnowEvents.send("sessionChanged", session.toMap())
-        volumeManager.unregisterObserver()
+        val sessionId = session.id
         if (targetPlayerId == null) {
             player.setSession(null, musicSession)
+            volumeManager.detach()
         } else {
             player.setSession(targetPlayerId, musicSession)
-            volumeManager.setInitialVolume(musicSession.id, null)
-            volumeManager.registerObserver()
+            if (sessionId != null) {
+                volumeManager.attach(sessionId)
+            }
         }
+        publishPlaybackState()
         queueManager.setSession(musicSession)
     }
 
@@ -217,6 +232,15 @@ class SnowgrooveService : Service() {
             }
             targetPlayerId = id
             targetPlayerName = name
+            if (id != null) {
+                RemoteStatusPing.schedule(this@SnowgrooveService)
+            } else {
+                RemoteStatusPing.cancel(this@SnowgrooveService)
+                // Local playback, including bluetooth, uses the normal Android volume handling
+                // Don't wait on the server to give the volume keys back
+                volumeManager.detach()
+                publishPlaybackState()
+            }
             loadMusicSession()
         }
     }
@@ -248,7 +272,6 @@ class SnowgrooveService : Service() {
             }
             val currentSong = queueManager.currentSong
             player.loadAndPlay(currentSong?.webPath)
-            volumeManager.resume()
             updateMediaSession()
             currentFingerprint = currentSong?.fingerprint ?: null
         }
@@ -260,7 +283,6 @@ class SnowgrooveService : Service() {
         }
         serviceScope.launch(Dispatchers.Main) {
             player.pause()
-            volumeManager.pause()
             updateMediaSession()
         }
     }
@@ -376,38 +398,7 @@ class SnowgrooveService : Service() {
             serviceScope.launch(Dispatchers.IO) {
                 while (isActive) {
                     try {
-                        player.getStatus()?.let { playerStatus ->
-                            val computedStatus =
-                                PlayerStatus(
-                                    positionSeconds = (playerStatus.positionSeconds ?: 0L),
-                                    durationSeconds = (queueManager.currentSong?.duration?.toLong() ?: 0L),
-                                    isPlaying = (playerStatus.isPlaying ?: false),
-                                    isLoaded = true,
-                                    playerState = (playerStatus.playerState ?: "stopped"),
-                                    queueFingerprint = (playerStatus.queueFingerprint ?: ""),
-                                    currentSongIndex = (playerStatus.currentSongIndex ?: 0),
-                                    volume = (playerStatus.volume ?: 0.0),
-                                )
-                            currentStatus = computedStatus
-                            if (currentStatus != lastStatus) {
-                                if (isRemote) {
-                                    volumeManager.setInitialVolume(musicSession.id, playerStatus.volume)
-                                }
-                                if (currentStatus?.currentSongIndex != lastStatus?.currentSongIndex &&
-                                    currentStatus?.queueFingerprint == lastStatus?.queueFingerprint
-                                ) {
-                                    queueManager.setCurrentIndex(currentStatus?.currentSongIndex ?: 0)
-                                }
-                                if (currentStatus?.queueFingerprint != lastStatus?.queueFingerprint) {
-                                    loadMusicSession()
-                                }
-                                lastStatus = currentStatus
-                                withContext(Dispatchers.Main) {
-                                    onStatusUpdate?.invoke(computedStatus)
-                                    updateMediaSession()
-                                }
-                            }
-                        }
+                        player.getStatus()?.let { applyStatus(it) }
                     } catch (exception: Exception) {
                         if (SnowConfig.DEBUG_ANDROID_AUDIO != null) {
                             SnowEvents.error(
@@ -420,6 +411,64 @@ class SnowgrooveService : Service() {
                     delay(SnowConfig.REMOTE_POLLING_DELAY_MILLISECONDS)
                 }
             }
+    }
+
+    // Both the progress loop and the ping deliver statuses, so only handle one at a time
+    private suspend fun applyStatus(playerStatus: PlayerStatus) =
+        statusMutex.withLock {
+            val computedStatus =
+                PlayerStatus(
+                    positionSeconds = (playerStatus.positionSeconds ?: 0L),
+                    durationSeconds = (queueManager.currentSong?.duration?.toLong() ?: 0L),
+                    isPlaying = (playerStatus.isPlaying ?: false),
+                    isLoaded = true,
+                    playerState = (playerStatus.playerState ?: "stopped"),
+                    queueFingerprint = (playerStatus.queueFingerprint ?: ""),
+                    currentSongIndex = (playerStatus.currentSongIndex ?: 0),
+                    volume = (playerStatus.volume ?: 0.0),
+                )
+            currentStatus = computedStatus
+            if (currentStatus != lastStatus) {
+                if (currentStatus?.currentSongIndex != lastStatus?.currentSongIndex &&
+                    currentStatus?.queueFingerprint == lastStatus?.queueFingerprint
+                ) {
+                    queueManager.setCurrentIndex(currentStatus?.currentSongIndex ?: 0)
+                }
+                if (currentStatus?.queueFingerprint != lastStatus?.queueFingerprint) {
+                    loadMusicSession()
+                }
+                lastStatus = currentStatus
+                withContext(Dispatchers.Main) {
+                    onStatusUpdate?.invoke(computedStatus)
+                    updateMediaSession()
+                }
+            }
+        }
+
+    // See RemoteStatusPing
+    fun pingRemoteStatus(onComplete: () -> Unit) {
+        if (!isRemote) {
+            onComplete()
+            return
+        }
+        RemoteStatusPing.schedule(this)
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                withTimeoutOrNull(SnowConfig.REMOTE_PING_TIMEOUT_MILLISECONDS) {
+                    // The network can take a moment to come back after the phone wakes up
+                    var playerStatus = player.getStatus()
+                    while (playerStatus == null) {
+                        delay(SnowConfig.REMOTE_PING_RETRY_DELAY_MILLISECONDS)
+                        playerStatus = player.getStatus()
+                    }
+                    applyStatus(playerStatus)
+                }
+            } catch (exception: Exception) {
+                Log.w("Snowgroove", "Remote status ping failed", exception)
+            } finally {
+                onComplete()
+            }
+        }
     }
 
     private suspend fun resolveArtworkBitmap(artworkUrl: String?): Bitmap? {
@@ -446,13 +495,43 @@ class SnowgrooveService : Service() {
         return downloadedBitmap
     }
 
+    // Android picks the play or pause button from this state, not from the notification's own actions.
+    // It must always be the truth. VolumeManager keeps the volume keys working while a remote is paused.
+    private fun publishPlaybackState() {
+        val isPlaying = currentStatus?.isPlaying ?: false
+        val positionSeconds = currentStatus?.positionSeconds ?: 0L
+        val stateCode =
+            if (isPlaying) {
+                PlaybackStateCompat.STATE_PLAYING
+            } else {
+                PlaybackStateCompat.STATE_PAUSED
+            }
+        val actions =
+            PlaybackStateCompat.ACTION_PLAY or
+                PlaybackStateCompat.ACTION_PAUSE or
+                PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+                PlaybackStateCompat.ACTION_SEEK_TO
+
+        mediaSession.setPlaybackState(
+            PlaybackStateCompat
+                .Builder()
+                .setState(stateCode, positionSeconds * 1000L, if (isPlaying) 1.0f else 0.0f)
+                .setActions(actions)
+                .build(),
+        )
+        volumeManager.setPlaying(isPlaying)
+    }
+
     suspend fun updateMediaSession() {
         if (queueManager.currentSong == null) {
+            // An emptied queue still needs to stop showing as playing
+            publishPlaybackState()
             return
         }
         val currentSong = queueManager.currentSong
         val isPlaying = currentStatus?.isPlaying ?: false
-        val positionSeconds = currentStatus?.positionSeconds ?: 0
         if (SnowConfig.DEBUG_ANDROID_AUDIO == "verbose") {
             SnowEvents.log(
                 "SnowgrooveService->updateMediaSession",
@@ -475,24 +554,8 @@ class SnowgrooveService : Service() {
                     }
                 }.build()
 
-        val stateCode = if (isPlaying ?: false) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
-        val actions =
-            PlaybackStateCompat.ACTION_PLAY or
-                PlaybackStateCompat.ACTION_PAUSE or
-                PlaybackStateCompat.ACTION_PLAY_PAUSE or
-                PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-                PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
-                PlaybackStateCompat.ACTION_SEEK_TO
-
-        val playbackState =
-            PlaybackStateCompat
-                .Builder()
-                .setState(stateCode, positionSeconds.toLong() * 1000L, if (isPlaying) 1.0f else 0.0f)
-                .setActions(actions)
-                .build()
-
         mediaSession.setMetadata(metadata)
-        mediaSession.setPlaybackState(playbackState)
+        publishPlaybackState()
 
         notificationManager.updateNotification(
             currentSong?.title,
@@ -506,6 +569,8 @@ class SnowgrooveService : Service() {
         if (SnowConfig.DEBUG_ANDROID_AUDIO != null) {
             SnowEvents.log("SnowgrooveService->onDestroy", "Destroying service")
         }
+        runningInstance = null
+        RemoteStatusPing.cancel(this)
         progressJob?.cancel()
         lastStatus = null
         volumeManager.cleanup()

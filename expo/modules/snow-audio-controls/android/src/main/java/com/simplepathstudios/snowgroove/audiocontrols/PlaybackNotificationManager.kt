@@ -11,6 +11,7 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 import androidx.media.session.MediaButtonReceiver
@@ -124,7 +125,14 @@ class PlaybackNotificationManager(
             } else {
                 service.startForeground(notificationId, notification)
             }
-        } catch (ignored: Exception) {
+        } catch (exception: Exception) {
+            // Without a foreground service, Android restricts what works while the screen is off
+            Log.e("Snowgroove", "Unable to start the foreground service", exception)
+            SnowEvents.error(
+                "PlaybackNotificationManager->startForegroundService",
+                "Unable to start the foreground service",
+                exception,
+            )
         }
     }
 

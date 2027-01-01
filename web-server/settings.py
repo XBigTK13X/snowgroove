@@ -4,8 +4,8 @@ import sys
 
 class Config:
     def __init__(self):
-        self.server_version = "1.4.8"
-        self.server_build_date = "November 19, 2026"
+        self.server_version = "1.4.10"
+        self.server_build_date = "January 01, 2027"
         self.server_build_dev_number = 1
         self.app_data_dir = '.snowgroove/'
         self.player_log_path = '.snowgroove/log/player.log'

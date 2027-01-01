@@ -10,6 +10,7 @@ import soco
 from db import db
 from log import log
 from settings import config
+import remote_player.volume_step as volume_step
 
 _active_subscriptions = {}
 _subscriptions_lock = threading.Lock()
@@ -276,6 +277,9 @@ def act(remote_player, remote_action, music_session):
             volume_level = float(volume_target)
             if 0.0 <= volume_level <= 1.0:
                 sonos_player.volume = volume_level * 100
+        elif volume_step.is_action(remote_action):
+            delta = round(volume_step.parse_delta(remote_action) * 100)
+            sonos_player.set_relative_volume(delta)
     except Exception as action_error:
         log.player(f'Sonos action failed for {remote_player.name}: {action_error}')
         db.op.update_remote_player_status(

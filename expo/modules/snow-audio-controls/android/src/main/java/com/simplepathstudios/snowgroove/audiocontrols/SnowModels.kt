@@ -57,6 +57,13 @@ data class Volume(
 ) : Record
 
 @Serializable
+data class VolumeStep(
+    @SerialName("music_session_id")
+    val musicSessionId: Int,
+    val steps: Int,
+)
+
+@Serializable
 data class MusicSession(
     @SerialName("music_session_id")
     @Field

@@ -3,6 +3,7 @@ package com.simplepathstudios.snowgroove.audiocontrols
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.PowerManager
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -49,6 +50,11 @@ interface SnowgrooveApiService {
     @POST("music-session/volume")
     suspend fun sendVolume(
         @Body payload: Volume,
+    ): Response<Unit>
+
+    @POST("music-session/volume/step")
+    suspend fun sendVolumeStep(
+        @Body payload: VolumeStep,
     ): Response<Unit>
 
     @GET("music-session")
@@ -259,6 +265,20 @@ object ApiClient {
                     null
                 }
             }
+        }
+    }
+
+    suspend fun stepRemoteVolume(
+        sessionId: Int,
+        steps: Int,
+    ) {
+        try {
+            val response = requireService().sendVolumeStep(VolumeStep(musicSessionId = sessionId, steps = steps))
+            if (!response.isSuccessful) {
+                Log.w("Snowgroove", "Volume step rejected by server: HTTP ${response.code()}")
+            }
+        } catch (exception: Exception) {
+            Log.w("Snowgroove", "Volume step failed to send", exception)
         }
     }
 
