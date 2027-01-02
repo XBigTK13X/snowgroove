@@ -13,6 +13,9 @@ class SnowAudioControlsModule : Module() {
     private var service: SnowgrooveService? = null
     private var isBound = false
 
+    // This module only gets created by opening the app
+    private var isAppVisible = true
+
     private fun safeSendEvent(
         name: String,
         body: Map<String, Any?> = emptyMap(),
@@ -33,6 +36,7 @@ class SnowAudioControlsModule : Module() {
             ) {
                 val binder = binderService as? SnowgrooveService.LocalBinder
                 service = binder?.getService()
+                service?.setAppVisible(isAppVisible)
 
                 service?.onStatusUpdate = { status ->
                     safeSendEvent("statusUpdate", status.toMap())
@@ -76,6 +80,17 @@ class SnowAudioControlsModule : Module() {
                 val intent = Intent(context, SnowgrooveService::class.java)
                 ContextCompat.startForegroundService(context, intent)
                 context.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+            }
+
+            // Turning the screen off also counts as entering the background
+            OnActivityEntersForeground {
+                isAppVisible = true
+                service?.setAppVisible(true)
+            }
+
+            OnActivityEntersBackground {
+                isAppVisible = false
+                service?.setAppVisible(false)
             }
 
             Function("configureApi") { baseUrl: String, token: String ->
@@ -144,6 +159,7 @@ class SnowAudioControlsModule : Module() {
 
             OnDestroy {
                 SnowEvents.setEventEmitter(null)
+                service?.setAppVisible(false)
                 val context = appContext.reactContext
                 if (context != null && isBound) {
                     try {

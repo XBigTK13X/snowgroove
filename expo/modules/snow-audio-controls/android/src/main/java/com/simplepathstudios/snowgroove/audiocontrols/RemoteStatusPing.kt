@@ -10,8 +10,8 @@ import android.util.Log
 
 // Wakes the phone every few minutes to ask the server if the remote device is really playing
 //
-// The normal polling loop stalls while the phone sleeps, so playback started from somewhere else can
-// go unnoticed. Android takes the service out of the foreground after about 10 minutes of looking
+// The normal polling loop rarely checks in the background and stalls while the phone sleeps, so
+// playback started from somewhere else can go unnoticed. Android takes the service out of the foreground after about 10 minutes of looking
 // paused, which can break the volume keys while the screen is off.
 
 class RemoteStatusPing : BroadcastReceiver() {
